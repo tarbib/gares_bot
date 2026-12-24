@@ -14,10 +14,14 @@ ne fait pas : venir à toi. Tout le reste est du chemin vers elle.
 API SNCF (instance Navitia) :
     /places                            recherche de gare
     /stop_areas/{id}/departures        tableau des départs
+    /stop_points?filter=has_code(UIC)  conversion des anciens identifiants
 """
 
 import os
+import re
 import html
+import uuid
+import base64
 import time
 import json
 import hashlib
@@ -40,6 +44,9 @@ TZ         = ZoneInfo(os.getenv("TZ", "Europe/Paris"))
 STATE_FILE = Path(os.getenv("STATE_FILE", "/app/data/state.json"))
 
 API_BASE     = "https://api.sncf.com/v1/coverage/sncf"
+# Les gares parisiennes regroupent aussi les transports urbains : sans ce filtre,
+# les métros remplissent le tableau et masquent les trains, même suivis.
+URBAN_MODES  = ("Metro", "Bus", "Tramway")
 HTTP_TIMEOUT = 10.0        # court : on répond souvent à un callback, qui expire
 
 PAGE          = 6          # départs affichés par tableau
@@ -80,6 +87,33 @@ ALLOWED_IDS = {
 _cache: dict[tuple, tuple[float, list]] = {}
 _hits: dict[int, list[float]] = {}
 _names: dict[str, str] = {}     # id de gare → nom
+_resolved: dict[str, str] = {}  # ancien id de gare → id actuel
+
+
+# ── Identifiants de gare ──────────────────────────────────────────────────────
+
+LEGACY_SID = re.compile(r"stop_area:SNCF:(\d+)")
+LONG_SID   = re.compile(r"stop_area:SNC:FR::([A-Z]+):([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):")
+
+
+def pack_sid(sid: str) -> str:
+    """Raccourcit un identifiant pour les boutons.
+
+    Les identifiants SNCF font 59 octets, or Telegram limite un callback à 64 :
+    l'UUID passe en base64 (22 caractères). Les autres formats restent tels quels.
+    """
+    m = LONG_SID.fullmatch(sid)
+    if not m:
+        return sid
+    code = base64.urlsafe_b64encode(uuid.UUID(m[2]).bytes).decode().rstrip("=")
+    return f"~{m[1]}~{code}"
+
+
+def unpack_sid(packed: str) -> str:
+    if not packed.startswith("~"):
+        return packed
+    _, kind, code = packed.split("~", 2)
+    return f"stop_area:SNC:FR::{kind}:{uuid.UUID(bytes=base64.urlsafe_b64decode(code + '=='))}:"
 
 
 # ── État persistant ───────────────────────────────────────────────────────────
@@ -169,6 +203,29 @@ def toggle_favorite(uid: int, sid: str, name: str) -> bool:
     return True
 
 
+def migrate_state(old: str, new: str):
+    """Remplace un ancien identifiant de gare partout dans l'état."""
+    state, changed = load_state(), False
+    for entry in state.values():
+        for field in ("favorites", "recents"):
+            stations = entry.get(field) or []
+            if not any(s["id"] == old for s in stations):
+                continue
+            changed = True
+            # dict : une gare déjà rajoutée à la main ne doit pas apparaître deux fois.
+            unique = {}
+            for s in stations:
+                sid = new if s["id"] == old else s["id"]
+                unique.setdefault(sid, {**s, "id": sid})
+            entry[field] = list(unique.values())
+        for w in (entry.get("watches") or {}).values():
+            if isinstance(w, dict) and w.get("sid") == old:
+                w["sid"] = new
+                changed = True
+    if changed:
+        save_state(state)
+
+
 # ── Garde-fous ────────────────────────────────────────────────────────────────
 
 def allowed(update: Update) -> bool:
@@ -228,6 +285,38 @@ async def search_stations(query: str, limit: int = 5) -> list[dict]:
     return out
 
 
+async def resolve_sid(sid: str) -> str:
+    """Convertit un ancien identifiant (stop_area:SNCF:<code UIC>) en actuel.
+
+    L'API ne connaît plus l'ancien format, mais le code UIC qu'il contenait
+    reste attaché aux points d'arrêt. Sans correspondance, `sid` est renvoyé tel quel.
+    """
+    m = LEGACY_SID.fullmatch(sid)
+    if not m:
+        return sid
+    if sid in _resolved:
+        return _resolved[sid]
+    r = await client().get(
+        f"{API_BASE}/stop_points",
+        params={"filter": f"stop_point.has_code(UIC,{m[1]})",
+                "depth": 1, "disable_geojson": "true"},
+    )
+    if r.status_code == 404:
+        return sid
+    r.raise_for_status()
+    areas = [p["stop_area"]["id"] for p in r.json().get("stop_points", []) if p.get("stop_area")]
+    if not areas:
+        return sid
+    # Un même code peut aussi désigner l'arrêt francilien (IDFM) : priorité à la SNCF.
+    new = next((a for a in areas if a.startswith("stop_area:SNC:")), areas[0])
+    _resolved[sid] = new
+    if sid in _names:
+        _names.setdefault(new, _names[sid])
+    migrate_state(sid, new)
+    logger.info("Gare migrée : %s → %s", sid, new)
+    return new
+
+
 async def fetch_departures(sid: str, from_dt: str, count: int = PAGE) -> list[dict]:
     r = await client().get(
         f"{API_BASE}/stop_areas/{sid}/departures",
@@ -235,6 +324,7 @@ async def fetch_departures(sid: str, from_dt: str, count: int = PAGE) -> list[di
             "from_datetime": from_dt, "count": count,
             "data_freshness": "realtime",     # horaires temps réel, pas théoriques
             "disable_geojson": "true", "depth": 1,
+            "forbidden_uris[]": [f"physical_mode:{m}" for m in URBAN_MODES],
         },
     )
     r.raise_for_status()
@@ -376,12 +466,12 @@ def format_train(w: dict, live: dict | None) -> str:
 
 def day_keyboard(sid: str, is_fav: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Aujourd'hui", callback_data=f"b|{start_of(now_local().date())}|{sid}"),
+        [InlineKeyboardButton("Aujourd'hui", callback_data=f"b|{start_of(now_local().date())}|{pack_sid(sid)}"),
          InlineKeyboardButton("Demain",
-                              callback_data=f"b|{start_of(now_local().date()+timedelta(days=1))}|{sid}")],
-        [InlineKeyboardButton("Autre date…", callback_data=f"o|{sid}")],
+                              callback_data=f"b|{start_of(now_local().date()+timedelta(days=1))}|{pack_sid(sid)}")],
+        [InlineKeyboardButton("Autre date…", callback_data=f"o|{pack_sid(sid)}")],
         [InlineKeyboardButton("★ Retirer des favoris" if is_fav else "☆ Ajouter aux favoris",
-                              callback_data=f"v|{sid}")],
+                              callback_data=f"v|{pack_sid(sid)}")],
     ])
 
 
@@ -397,21 +487,21 @@ def board_keyboard(sid: str, items: list, from_dt: str, is_fav: bool) -> InlineK
         last = r["real"]
         label = f"{r['real']:%H:%M}" + (f" · {r['dir']}" if r["dir"] else "")
         row.append(InlineKeyboardButton(
-            label[:26], callback_data=f"t|{r['base']:%Y%m%dT%H%M%S}|{r['num']}|{sid}"))
+            label[:26], callback_data=f"t|{r['base']:%Y%m%dT%H%M%S}|{r['num']}|{pack_sid(sid)}"))
         if len(row) == 2:
             rows.append(row); row = []
     if row:
         rows.append(row)
 
-    nav = [InlineKeyboardButton("🔄 Actualiser", callback_data=f"b|{from_dt}|{sid}")]
+    nav = [InlineKeyboardButton("🔄 Actualiser", callback_data=f"b|{from_dt}|{pack_sid(sid)}")]
     if last:
         nxt = (last + timedelta(minutes=1)).strftime("%Y%m%dT%H%M%S")
-        nav.append(InlineKeyboardButton("▾ Plus tard", callback_data=f"b|{nxt}|{sid}"))
+        nav.append(InlineKeyboardButton("▾ Plus tard", callback_data=f"b|{nxt}|{pack_sid(sid)}"))
     rows.append(nav)
     rows.append([
         InlineKeyboardButton("★ Retirer des favoris" if is_fav else "☆ Favori",
-                              callback_data=f"f|{from_dt}|{sid}"),
-        InlineKeyboardButton("📅 Autre jour", callback_data=f"j|{sid}"),
+                              callback_data=f"f|{from_dt}|{pack_sid(sid)}"),
+        InlineKeyboardButton("📅 Autre jour", callback_data=f"j|{pack_sid(sid)}"),
     ])
     return InlineKeyboardMarkup(rows)
 
@@ -420,7 +510,7 @@ def train_keyboard(key: str, watching: bool, sid: str, from_dt: str) -> InlineKe
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔕 Ne plus suivre" if watching else "🔔 Suivre ce train",
                               callback_data=f"{'u' if watching else 'w'}|{key}")],
-        [InlineKeyboardButton("← Retour au tableau", callback_data=f"b|{from_dt}|{sid}")],
+        [InlineKeyboardButton("← Retour au tableau", callback_data=f"b|{from_dt}|{pack_sid(sid)}")],
     ])
 
 
@@ -507,6 +597,7 @@ async def watch_tick(ctx: ContextTypes.DEFAULT_TYPE):
         # On repart un peu avant l'horaire théorique : un train retardé reste
         # dans la fenêtre, un train avancé aussi.
         from_dt = (sched - timedelta(minutes=20)).strftime("%Y%m%dT%H%M%S")
+        w["sid"] = await resolve_sid(w["sid"])
         items, _ = await cached_departures(w["sid"], from_dt, count=20, force=True)
     except Exception as e:
         logger.info("Suivi %s : %s", key, type(e).__name__)
@@ -585,8 +676,8 @@ async def start_command(update: Update, ctx):
     favs = get_favorites(uid)
     fav_ids = {s["id"] for s in favs}
     recents = [s for s in get_recents(uid) if s["id"] not in fav_ids]
-    rows = [[InlineKeyboardButton(f"★ {s['name'][:38]}", callback_data=f"j|{s['id']}")] for s in favs]
-    rows += [[InlineKeyboardButton(s["name"][:40], callback_data=f"j|{s['id']}")] for s in recents]
+    rows = [[InlineKeyboardButton(f"★ {s['name'][:38]}", callback_data=f"j|{pack_sid(s['id'])}")] for s in favs]
+    rows += [[InlineKeyboardButton(s["name"][:40], callback_data=f"j|{pack_sid(s['id'])}")] for s in recents]
     kb = InlineKeyboardMarkup(rows) if rows else None
     await update.message.reply_text(
         "🚆 Envoie-moi le nom d'une gare.\n\n<i>Rennes · Paris Montparnasse · Lille Flandres</i>",
@@ -598,8 +689,8 @@ def favorites_view(uid: int) -> tuple[str, InlineKeyboardMarkup | None]:
     if not favs:
         return ("Aucune gare en favori.\nAffiche une gare, puis touche ☆ Favori.", None)
     lines = [f"🚉 {html.escape(s['name'])}" for s in favs]
-    rows = [[InlineKeyboardButton(s["name"][:34], callback_data=f"j|{s['id']}"),
-             InlineKeyboardButton("🗑", callback_data=f"g|{s['id']}")]
+    rows = [[InlineKeyboardButton(s["name"][:34], callback_data=f"j|{pack_sid(s['id'])}"),
+             InlineKeyboardButton("🗑", callback_data=f"g|{pack_sid(s['id'])}")]
             for s in favs]
     text = ("⭐ <b>Gares favorites</b>\n\n" + "\n".join(lines) +
             "\n\n<i>Touche une gare pour l'ouvrir, 🗑 pour la retirer.</i>")
@@ -690,7 +781,7 @@ async def handle_text(update: Update, ctx):
     await update.message.reply_text(
         "Quelle gare ?",
         reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton(c["name"][:60], callback_data=f"j|{c['id']}")]
+            [[InlineKeyboardButton(c["name"][:60], callback_data=f"j|{pack_sid(c['id'])}")]
              for c in results]))
 
 
@@ -733,6 +824,18 @@ async def on_button(update: Update, ctx):
     if rate_limited(uid):
         await q.answer("Trop de requêtes, patiente un instant.", show_alert=True)
         return
+
+    # Tous les boutons de gare finissent par son identifiant : il est décodé ici,
+    # et converti s'il vient d'un message antérieur au changement de format.
+    pos = {"j": 1, "v": 1, "o": 1, "g": 1, "b": 2, "f": 2, "t": 3}.get(a)
+    if pos:
+        try:
+            sid = await resolve_sid(unpack_sid("|".join(parts[pos:])))
+        except Exception as e:
+            logger.error("Identifiant de gare : %s", type(e).__name__)
+            await q.answer(api_error(e), show_alert=True)
+            return
+        parts[pos:] = [sid]
 
     # Choix du jour
     if a == "j":
@@ -900,6 +1003,18 @@ async def on_start(app: Application):
         BotCommand("gares", "Gares favorites"),
         BotCommand("start", "Chercher une gare"),
     ])
+    # Anciens identifiants : convertis dès le démarrage. En cas d'échec, ils le
+    # seront à la première utilisation.
+    for uid_s in load_state():       # noms des gares, vides après un redémarrage
+        get_recents(int(uid_s)), get_favorites(int(uid_s))
+    old = {s["id"] for e in load_state().values()
+           for f in ("favorites", "recents") for s in e.get(f) or []}
+    for sid in sorted(old):
+        try:
+            await resolve_sid(sid)
+        except Exception as e:
+            logger.warning("Migration de %s reportée : %s", sid, type(e).__name__)
+
     # Les suivis survivent au redémarrage : sans cela, une alerte promise
     # disparaîtrait au premier `docker compose up`.
     if not app.job_queue:
