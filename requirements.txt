@@ -1,2 +1,2 @@
-python-telegram-bot[job-queue]==20.0
-httpx==0.23.3
+python-telegram-bot[job-queue]==22.8
+httpx
