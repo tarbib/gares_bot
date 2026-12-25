@@ -6,6 +6,7 @@ Ce bot Telegram open source permet de consulter facilement les horaires des trai
 
 * **Recherche** d'une gare par son nom ou autour de votre position, avec gares favorites et récentes.
 * **Tableau des départs** en temps réel, pour aujourd'hui, la semaine à venir ou une date précise.
+* **Trajet direct** entre deux gares, avec heure d'arrivée et durée (sans correspondance).
 * **Suivi d'un train** : jusqu'à 5 trains simultanément par utilisateur.
 * **Alertes automatiques** dès 3 minutes de retard, en cas de suppression ou de retour à l'heure, avec le train suivant dans la même direction.
 
@@ -22,8 +23,9 @@ Ce bot Telegram open source permet de consulter facilement les horaires des trai
 | Envoi | Action |
 | :--- | :--- |
 | *Nom d'une gare* | Affiche ses prochains départs. |
+| 🎯 *Destination* | Sur le tableau d'une gare : écrivez la gare d'arrivée pour voir les trains directs. |
 | 📍 *Position* | Propose les gares les plus proches. |
-| *JJ/MM* | Affiche les départs de la dernière gare consultée à cette date. |
+| *JJ/MM* | Affiche le dernier tableau consulté (gare ou trajet) à cette date. |
 | `/gares` | Liste les gares favorites et récentes. |
 | `/suivis` | Liste les trains surveillés. |
 
