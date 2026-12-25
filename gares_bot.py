@@ -187,14 +187,33 @@ async def nearby(lat: float, lon: float) -> list[tuple[str, int]]:
 
 
 async def departures(sid: str, start: datetime, count: int = PAGE,
-                     freshness: str = "realtime") -> list[dict]:
+                     freshness: str = "realtime", span: timedelta = timedelta(days=1)) -> list[dict]:
     data = await api(f"/stop_areas/{sid}/departures", {
         "from_datetime": f"{start:%Y%m%dT%H%M%S}", "count": count,
-        "data_freshness": freshness, "forbidden_uris[]": URBAN,
+        "duration": int(span.total_seconds()), "data_freshness": freshness, "forbidden_uris[]": URBAN,
     })
     disruptions = {d["id"]: d for d in data.get("disruptions", [])}
     trains = [read_train(d, disruptions) for d in data.get("departures", [])]
     return sorted(trains, key=lambda t: t["real"])
+
+
+async def page_before(sid: str, start: datetime) -> datetime | None:
+    """Début de la page qui précède `start`, sans remonter avant maintenant.
+
+    L'API ne sait lire que vers l'avant : on élargit jusqu'à remplir une page.
+    """
+    found = []
+    for hours in (1, 4, 24):
+        since = max(start - timedelta(hours=hours), now())
+        if since >= start:
+            break
+        found = [t["real"] for t in await departures(sid, since, 300, span=start - since)
+                 if t["real"] < start]
+        if len(found) >= PAGE:
+            break
+    # Ne pas couper une minute en deux : le tableau repart toujours d'une minute entière.
+    whole = [t for i, t in enumerate(found) if i >= len(found) - PAGE and (i == 0 or stamp(found[i - 1]) != stamp(t))]
+    return (whole or found[-1:] or [None])[0]
 
 
 def read_train(departure: dict, disruptions: dict) -> dict:
@@ -319,6 +338,8 @@ def board_view(sid: str, start: datetime, trains: list[dict],
 
     keys = [button(f"{t['real']:%H:%M} · {t['dir']}"[:26], "t", train_ref(sid, t)) for t in trains]
     nav = [button("🔄 Actualiser", "b", stamp(start), code)]
+    if start > now():
+        nav.insert(0, button("▴ Plus tôt", "p", stamp(start), code))
     if trains:
         first, last = trains[0]["real"], trains[-1]["real"]
         # On repart de la dernière minute affichée : deux trains peuvent la partager.
@@ -456,9 +477,13 @@ async def open_board(update: Update, ctx: Context, sid: str, start: datetime, st
 
 
 async def on_board(update: Update, ctx: Context):
-    """b : afficher le tableau ; f : basculer le favori."""
+    """b : afficher le tableau ; p : la page d'avant ; f : basculer le favori."""
     action, when, code = ctx.match.groups()
-    await open_board(update, ctx, unpack(code), unstamp(when), star=action == "f")
+    start = unstamp(when)
+    if action == "p" and not (start := await page_before(unpack(code), start)):
+        await update.callback_query.answer("Aucun train plus tôt.")
+        return
+    await open_board(update, ctx, unpack(code), start, star=action == "f")
     await update.callback_query.answer()
 
 
@@ -698,7 +723,7 @@ def main():
         CommandHandler("suivis", my_trains),
         # Pas un CommandHandler : une commande collée avec sa mise en forme n'en est plus une pour Telegram.
         MessageHandler(filters.Regex(r"^/utilisateurs\b") & filters.User(ADMIN_ID), users),
-        CallbackQueryHandler(on_board, r"^([bf])\|(\d{10})\|([\w:~-]+)$"),
+        CallbackQueryHandler(on_board, r"^([bfp])\|(\d{10})\|([\w:~-]+)$"),
         CallbackQueryHandler(on_train, r"^([twu])\|(\d{10}\|[^|]*\|[\w:~-]+)$"),
         CallbackQueryHandler(on_day, r"^([da])\|([\w:~-]+)$"),
         CallbackQueryHandler(on_remove_favorite, r"^x\|([\w:~-]+)$"),
