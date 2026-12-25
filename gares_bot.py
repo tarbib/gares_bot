@@ -326,6 +326,9 @@ def button(text: str, *data: str, style: str | None = None) -> InlineKeyboardBut
     return InlineKeyboardButton(text, callback_data="|".join(data), style=style)
 
 
+HOME = [button("🏠 Accueil", "h")]
+
+
 def live(dt: datetime, text: str) -> str:
     """Durée relative que Telegram tient à jour (« dans 12 minutes »).
 
@@ -343,15 +346,15 @@ def countdown(dt: datetime) -> str:
 
 
 def stations_keyboard(stations: list[tuple[str, str]]) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[button(text[:60], "b", stamp(now()), pack(sid))]
-                                 for sid, text in stations])
+    return InlineKeyboardMarkup([*([button(text[:60], "b", stamp(now()), pack(sid))]
+                                   for sid, text in stations), HOME])
 
 
 def day_keyboard(target: str) -> InlineKeyboardMarkup:
     today = now().date()
     days = [button(day_label(d).capitalize(), page_data(target, datetime.combine(d, MORNING)))
             for d in (today + timedelta(days=n) for n in range(7))]
-    return InlineKeyboardMarkup([days[:2], days[2:5], [*days[5:], button("Autre date…", "a", target)]])
+    return InlineKeyboardMarkup([days[:2], days[2:5], [*days[5:], button("Autre date…", "a", target)], HOME])
 
 
 def departure_time(t: dict, start: datetime) -> str:
@@ -396,6 +399,7 @@ def board_view(sid: str, start: datetime, trains: list[dict],
         navigation(code, start, trains),
         [button("★ Retirer des favoris" if favorite else "☆ Favori", "f", stamp(start), code),
          button("📅 Autre jour", "d", code)],
+        HOME,
     ])
 
 
@@ -417,8 +421,9 @@ def route_view(origin: str, dest: str, start: datetime,
     return "\n\n".join(blocks), InlineKeyboardMarkup([
         *(keys[i:i + 2] for i in range(0, len(keys), 2)),
         navigation(f"{a}|{b}", start, trains),
-        [button("⇄ Retour", page_data(f"{b}|{a}", start)), button("📅 Autre jour", "d", f"{a}|{b}")],
-        [button("← Tous les départs", page_data(a, start))],
+        [button(f"← Départs de {NAMES.get(origin, 'la gare')}"[:40], page_data(a, start)),
+         button("📅 Autre jour", "d", f"{a}|{b}")],
+        HOME,
     ])
 
 
@@ -458,7 +463,8 @@ def train_view(uid: int, ref: str, train: dict | None,
     if following and state != "à l'heure":
         keys.append([button(f"➡️ Suivant : {following['real']:%H:%M} · {following['label']}",
                             "t", train_ref(unpack(code), following))])
-    keys.append([button("🔄 Actualiser", "t", ref), button("← Tableau", page_data(back if back.split("|")[0] == code else code, planned))])
+    keys.append([button("🔄 Actualiser", "t", ref), button("← Retour à la liste", page_data(back if back.split("|")[0] == code else code, planned))])
+    keys.append(HOME)
     return text, InlineKeyboardMarkup(keys)
 
 
@@ -479,9 +485,28 @@ async def start(update: Update, ctx: Context):
         "🚆 Envoie-moi le nom d'une gare, ou ta position.\n\n"
         "<i>Rennes · Paris Montparnasse · Lille Flandres</i>",
         reply_markup=LOCATION_KEYBOARD if private else None)
-    me = profile(update.effective_user.id)
-    if me["favorites"] or me["recents"]:
-        await my_stations(update, ctx)
+    if any(profile(update.effective_user.id)[key] for key in ("favorites", "recents", "watches")):
+        await home(update, ctx)
+
+
+async def home(update: Update, ctx: Context):
+    """Tout ce qui est à soi, sur un écran : trains suivis, favoris, gares récentes."""
+    ctx.user_data.pop("origin", None)
+    me, when = profile(update.effective_user.id), stamp(now())
+    favorites = {s["id"] for s in me["favorites"]}
+    keys = watch_buttons(me["watches"])
+    keys += [[button(f"★ {s['name']}"[:40], "b", when, pack(s["id"]))] for s in me["favorites"]]
+    keys += [[button(s["name"][:40], "b", when, pack(s["id"]))] for s in me["recents"] if s["id"] not in favorites]
+    if favorites:
+        keys.append([button("✏️ Gérer mes favoris", "m")])
+    await show(update, "🏠 <b>Accueil</b>\nEnvoie le nom d'une gare"
+                       + (", ou choisis :" if keys else "."), InlineKeyboardMarkup(keys))
+
+
+async def on_home(update: Update, ctx: Context):
+    """h : accueil ; m : gérer les favoris."""
+    await (home if ctx.match[1] == "h" else my_stations)(update, ctx)
+    await update.callback_query.answer()
 
 
 async def my_stations(update: Update, ctx: Context):
@@ -489,13 +514,14 @@ async def my_stations(update: Update, ctx: Context):
     favorites = {s["id"]: s["name"] for s in me["favorites"]}
     recents = {s["id"]: s["name"] for s in me["recents"] if s["id"] not in favorites}
     if not favorites and not recents:
-        await show(update, "Aucune gare pour l'instant.\nEnvoie-moi un nom, puis touche ☆ Favori.")
+        await show(update, "Aucune gare pour l'instant.\nEnvoie-moi un nom, puis touche ☆ Favori.",
+                   InlineKeyboardMarkup([HOME]))
         return
     when = stamp(now())
     await show(update, "⭐ <b>Mes gares</b>\n<i>🗑 retire une gare des favoris.</i>", InlineKeyboardMarkup(
         [[button(f"★ {name}"[:34], "b", when, pack(sid)), button("🗑", "x", pack(sid))]
          for sid, name in favorites.items()]
-        + [[button(name[:40], "b", when, pack(sid))] for sid, name in recents.items()]))
+        + [[button(name[:40], "b", when, pack(sid))] for sid, name in recents.items()] + [HOME]))
 
 
 async def on_remove_favorite(update: Update, ctx: Context):
@@ -523,7 +549,8 @@ async def on_text(update: Update, ctx: Context):
                else open_board(update, ctx, found[0], now()))
     elif origin:
         await show(update, f"{escape(NAMES.get(origin, 'Gare'))} → quelle gare ?", InlineKeyboardMarkup([
-            [button(NAMES[sid][:60], page_data(f"{pack(origin)}|{pack(sid)}", now()))] for sid in found]))
+            [button(NAMES[sid][:60], page_data(f"{pack(origin)}|{pack(sid)}", now()))] for sid in found]
+            + [HOME]))
     else:
         await show(update, "Quelle gare ?", stations_keyboard([(sid, NAMES[sid]) for sid in found]))
 
@@ -633,15 +660,17 @@ async def on_date(update: Update, ctx: Context):
 
 # ── Train et suivi ────────────────────────────────────────────────────────────
 
+def watch_buttons(watches: dict) -> list[list[InlineKeyboardButton]]:
+    return [[button(f"{ICONS.get(w['status'], '⚠️')} {day_label(unstamp(ref[:10]).date())} "
+                    f"{unstamp(ref[:10]):%H:%M} · {w['label']} · {w['station']}"[:60], "t", ref)]
+            for ref, w in sorted(watches.items())]
+
+
 async def my_trains(update: Update, ctx: Context):
     watches = profile(update.effective_user.id)["watches"]
-    if not watches:
-        await show(update, "Aucun train suivi.\nOuvre une gare, touche un train, puis 🔔.")
-        return
-    await show(update, "🔔 <b>Trains suivis</b>", InlineKeyboardMarkup([
-        [button(f"{ICONS.get(w['status'], '⚠️')} {day_label(unstamp(ref[:10]).date())} "
-                f"{unstamp(ref[:10]):%H:%M} · {w['label']} · {w['station']}"[:60], "t", ref)]
-        for ref, w in sorted(watches.items())]))
+    await show(update, "🔔 <b>Trains suivis</b>" if watches else
+               "Aucun train suivi.\nOuvre une gare, touche un train, puis 🔔.",
+               InlineKeyboardMarkup([*watch_buttons(watches), HOME]))
 
 
 async def on_train(update: Update, ctx: Context):
@@ -844,6 +873,7 @@ def main():
         CallbackQueryHandler(on_destination, r"^g\|([\w:~-]+)$"),
         CallbackQueryHandler(on_day, r"^([da])\|([\w:~|-]+)$"),
         CallbackQueryHandler(on_remove_favorite, r"^x\|([\w:~-]+)$"),
+        CallbackQueryHandler(on_home, r"^([hm])$"),
         CallbackQueryHandler(on_stale),
         MessageHandler(filters.LOCATION, on_location),
         MessageHandler(filters.Regex(r"^\s*(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{4}|\d{2}))?\s*$"), on_date),
