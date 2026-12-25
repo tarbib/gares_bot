@@ -8,6 +8,7 @@ services:
       - TELEGRAM_TOKEN=${TELEGRAM_TOKEN}
       - SNCF_TOKEN=${SNCF_TOKEN}
       - ALLOWED_USER_IDS=${ALLOWED_USER_IDS}
+      - ADMIN_ID=${ADMIN_ID:-}
       - TZ=${TZ:-Europe/Paris}
     volumes:
       - ./data:/app/data

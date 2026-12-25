@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from telegram import (
     BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
-    KeyboardButton, ReplyKeyboardMarkup, Update,
+    KeyboardButton, ReplyKeyboardMarkup, Update, User,
 )
 from telegram.constants import ChatType, KeyboardButtonStyle, ParseMode
 from telegram.error import BadRequest, TelegramError
@@ -42,6 +42,7 @@ from telegram.ext import (
 TZ          = ZoneInfo(os.getenv("TZ") or "Europe/Paris")
 STATE_FILE  = Path(os.getenv("STATE_FILE", "/app/data/state.json"))
 ALLOWED_IDS = {int(u) for u in os.getenv("ALLOWED_USER_IDS", "").replace(",", " ").split()}
+ADMIN_ID    = int(os.getenv("ADMIN_ID") or 0)       # prévenu des nouveaux venus ; 0 = personne
 
 PAGE          = 6           # départs par tableau
 RECENTS       = 3           # gares récentes proposées
@@ -70,7 +71,8 @@ logger = logging.getLogger("gares")
 
 
 # ── État ──────────────────────────────────────────────────────────────────────
-# {"<utilisateur>": {"favorites": [{id, name}], "recents": [{id, name}], "watches": {ref: {…}}}}
+# {"<utilisateur>": {"favorites": [{id, name}], "recents": [{id, name}], "watches": {ref: {…}},
+#                    "who": "Prénom (@pseudo)", "seen": "2026-12-25", "days": 3}}
 
 STATE: dict[str, dict] = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
 NAMES: dict[str, str] = {s["id"]: s["name"] for me in STATE.values()
@@ -585,6 +587,31 @@ async def guard(update: Update, ctx: Context):
         await tell(update, "Doucement 🙂 Réessaie dans une minute.")
         raise ApplicationHandlerStop
     hits.append(monotonic())
+    await note_visit(user, ctx)
+
+
+async def note_visit(user: User, ctx: Context):
+    """Retient qui utilise le bot, une fois par jour, et annonce les nouveaux à l'admin."""
+    me, today = profile(user.id), now().date().isoformat()
+    if me.get("seen") == today:
+        return
+    new = "seen" not in me
+    me.update(who=user.full_name + (f" (@{user.username})" if user.username else ""),
+              seen=today, days=me.get("days", 0) + 1)
+    save()
+    if new and ADMIN_ID and user.id != ADMIN_ID:
+        try:
+            await ctx.bot.send_message(ADMIN_ID, f"👤 Nouvel utilisateur : {escape(me['who'])}")
+        except TelegramError as e:              # ne doit pas gêner le nouveau venu
+            logger.warning("Admin non prévenu : %s", e)
+
+
+async def users(update: Update, ctx: Context):
+    """Réservé à l'admin : les 30 derniers utilisateurs, du plus récent au plus ancien."""
+    seen = sorted((me for me in STATE.values() if "seen" in me), key=lambda me: me["seen"], reverse=True)
+    lines = [f"{date.fromisoformat(me['seen']):%d/%m/%y} · {escape(me['who'])} · {me['days']} j" for me in seen[:30]]
+    await update.message.reply_text(
+        f"<b>{len(seen)} utilisateur(s)</b>\nDernier passage · nom · jours d'utilisation\n\n" + "\n".join(lines))
 
 
 async def tell(update: Update, text: str):
@@ -665,6 +692,7 @@ def main():
         CommandHandler(["start", "help"], start),
         CommandHandler("gares", my_stations),
         CommandHandler("suivis", my_trains),
+        CommandHandler("utilisateurs", users, filters.User(ADMIN_ID)),
         CallbackQueryHandler(on_board, r"^([bf])\|(\d{10})\|([\w:~-]+)$"),
         CallbackQueryHandler(on_train, r"^([twu])\|(\d{10}\|[^|]*\|[\w:~-]+)$"),
         CallbackQueryHandler(on_day, r"^([da])\|([\w:~-]+)$"),

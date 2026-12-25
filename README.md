@@ -12,7 +12,8 @@ Ce bot Telegram open source permet de consulter facilement les horaires des trai
 ## 🚀 Déploiement
 
 1. **Prérequis** : un token API SNCF (Navitia) et un token Telegram fourni par BotFather.
-2. **Configuration** : copiez `.env.example` vers `.env` et renseignez `TELEGRAM_TOKEN`, `SNCF_TOKEN`, `ALLOWED_USER_IDS` et `TZ`.
+2. **Configuration** : copiez `.env.example` vers `.env` et renseignez `TELEGRAM_TOKEN`, `SNCF_TOKEN`, `ALLOWED_USER_IDS`, `ADMIN_ID` et `TZ`.
+   Le bot retient le nom, le pseudo, le dernier jour et le nombre de jours d'utilisation de chaque personne ; `ADMIN_ID` est prévenu des nouveaux et peut les lister avec `/utilisateurs`.
 3. **Lancement** : `docker compose up -d`.
 4. **Mise à jour** : `docker compose pull && docker compose up -d`. L'image est construite par GitHub Actions à chaque push sur `main`.
 
