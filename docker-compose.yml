@@ -1,6 +1,6 @@
 services:
   gares_bot:
-    image: ghcr.io/tarbib/ubiquitous-doodle/gares_bot:latest
+    image: ghcr.io/tarbib/gares_bot/gares_bot:latest
     build: .
     container_name: gares_bot
     restart: unless-stopped
