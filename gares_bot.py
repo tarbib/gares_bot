@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from telegram import (
-    BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
+    BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup,
     KeyboardButton, ReplyKeyboardMarkup, Update, User,
 )
 from telegram.constants import ChatType, KeyboardButtonStyle, ParseMode
@@ -675,10 +675,14 @@ async def on_start(app: Application):
     logger.info("Accès : %s — suivis repris : %d",
                 f"{len(ALLOWED_IDS)} personne(s)" if ALLOWED_IDS else "ouvert à tous",
                 len(app.job_queue.jobs()))
-    await app.bot.set_my_commands([
-        BotCommand("gares", "Mes gares"),
-        BotCommand("suivis", "Trains que je surveille"),
-    ])
+    menu = [BotCommand("gares", "Mes gares"), BotCommand("suivis", "Trains que je surveille")]
+    await app.bot.set_my_commands(menu)
+    if ADMIN_ID:
+        try:
+            await app.bot.set_my_commands([*menu, BotCommand("utilisateurs", "Qui utilise le bot")],
+                                          scope=BotCommandScopeChat(ADMIN_ID))
+        except TelegramError as e:              # l'admin n'a pas encore écrit au bot
+            logger.warning("Menu admin non installé : %s", e)
 
 
 def main():
@@ -692,7 +696,8 @@ def main():
         CommandHandler(["start", "help"], start),
         CommandHandler("gares", my_stations),
         CommandHandler("suivis", my_trains),
-        CommandHandler("utilisateurs", users, filters.User(ADMIN_ID)),
+        # Pas un CommandHandler : une commande collée avec sa mise en forme n'en est plus une pour Telegram.
+        MessageHandler(filters.Regex(r"^/utilisateurs\b") & filters.User(ADMIN_ID), users),
         CallbackQueryHandler(on_board, r"^([bf])\|(\d{10})\|([\w:~-]+)$"),
         CallbackQueryHandler(on_train, r"^([twu])\|(\d{10}\|[^|]*\|[\w:~-]+)$"),
         CallbackQueryHandler(on_day, r"^([da])\|([\w:~-]+)$"),
