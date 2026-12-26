@@ -11,6 +11,10 @@ API SNCF (instance Navitia) :
     /coord/{lon;lat}/places_nearby    gares autour d'une position
     /stop_areas/{id}/departures       tableau des départs, et état d'un train précis
     /journeys                         trains directs entre deux gares
+    /stop_areas/{id}                  code UIC d'une gare
+
+L'API ne donne pas la voie : elle vient du panneau public de Gares & Connexions,
+sans clé mais non documenté. S'il tombe, le reste du suivi continue.
 """
 
 import json
@@ -53,7 +57,8 @@ MORNING       = time(5)     # début du tableau pour un autre jour
 
 MAX_WATCHES = 5                         # trains suivis en même temps par personne
 ALERT_MIN   = 3                         # retard, en minutes, à partir duquel on alerte
-WATCH_EVERY = timedelta(minutes=3)      # cadence de vérification
+WATCH_EVERY = 3                         # minutes entre deux vérifications, loin du départ
+WATCH_CLOSE = timedelta(minutes=30)     # avant le départ : chaque minute, et on guette la voie
 WATCH_FROM  = timedelta(minutes=90)     # avant le départ : première vérification
 WATCH_UNTIL = timedelta(minutes=20)     # après le départ réel : fin du suivi
 
@@ -303,6 +308,49 @@ async def find_train(ref: str) -> tuple[dict | None, dict | None]:
     return None, None
 
 
+# ── Panneau de gare ───────────────────────────────────────────────────────────
+
+panel = httpx.AsyncClient(base_url="https://www.garesetconnexions.sncf", timeout=10)
+UICS: dict[str, str] = {}
+
+
+async def uic(sid: str) -> str | None:
+    """Code UIC d'une gare : les identifiants de l'API ne le contiennent plus."""
+    if sid not in UICS:
+        area = (await api(f"/stop_areas/{sid}", {}))["stop_areas"][0]
+        found = [m[1] for c in area.get("codes", [])
+                 if (m := re.fullmatch(r"(?:00)?(87\d{6})", str(c.get("value", ""))))]
+        if not found:
+            logger.warning("Voie indisponible, pas de code UIC : %s", area.get("label", sid))
+            return None
+        UICS[sid] = found[0]
+    return UICS[sid]
+
+
+async def panel_entry(ref: str) -> tuple[str, datetime | None]:
+    """Voie affichée (« » tant qu'elle est inconnue) et heure de départ au panneau.
+
+    La voie est un plus : une panne ici ne doit pas bloquer les autres alertes.
+    """
+    when, num, code = ref.split("|")
+    try:
+        if not (station := await uic(unpack(code))):
+            return "", None
+        r = await panel.get(f"/schedule-table/Departures/00{station}")
+        r.raise_for_status()
+        for t in r.json():
+            sched, actual = (datetime.fromisoformat(t[key]).astimezone(TZ).replace(tzinfo=None)
+                             for key in ("scheduledTime", "actualTime"))
+            # Deux rames accouplées partagent une ligne : « 155926-155927 ».
+            if (t["trainMode"] == "TRAIN" and num in t["trainNumber"].split("-")
+                    and abs(sched - unstamp(when)) < timedelta(hours=12)):
+                platform = t["platform"]
+                return (platform["track"] or "") if platform["isTrackactive"] else "", actual
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
+        logger.warning("Panneau de gare illisible : %s", type(e).__name__)
+    return "", None
+
+
 def status(train: dict | None, planned: datetime) -> str:
     if not train:
         return "absent du tableau"
@@ -450,10 +498,12 @@ def train_view(uid: int, ref: str, train: dict | None,
         text += f"<b>{real:%H:%M}</b> au lieu de <s>{planned:%H:%M}</s>{countdown(real)}"
     else:
         text += f"<b>{real:%H:%M}</b>{countdown(real)}"
+    if watch and watch.get("platform") and state != "supprimé":
+        text += f"\n🛤️ <b>Voie {escape(watch['platform'])}</b>"
     if not train:
         text += "\n<i>Peut-être supprimé : à confirmer en gare.</i>"
     if watch:
-        text += "\n\n🔔 <i>Train suivi : je t'écris si quelque chose change.</i>"
+        text += "\n\n🔔 <i>Train suivi : je t'écris si quelque chose change, quand la voie s'affiche et au départ.</i>"
 
     keys = []
     if watch:
@@ -709,14 +759,14 @@ async def on_train(update: Update, ctx: Context):
 def schedule(jobs: JobQueue, uid: int, ref: str):
     """Un train suivi la veille ne coûte aucun appel à l'API jusqu'à WATCH_FROM."""
     first = max(unstamp(ref[:10]) - WATCH_FROM, now() + timedelta(seconds=5))
-    jobs.run_repeating(tick, WATCH_EVERY, first=first, data=(uid, ref),
+    jobs.run_repeating(tick, timedelta(minutes=1), first=first, data=(uid, ref),
                        job_kwargs={"id": f"{uid}|{ref}", "replace_existing": True})
 
 
 async def tick(ctx: Context):
-    """Vérifie un train suivi et n'écrit que si son statut a changé.
+    """Vérifie un train suivi ; écrit si son statut ou sa voie change, puis à son départ.
 
-    Le statut n'est retenu qu'une fois l'alerte partie : en cas de panne, elle
+    Rien n'est retenu avant que l'alerte soit partie : en cas de panne, elle
     est simplement retentée au passage suivant.
     """
     uid, ref = ctx.job.data
@@ -728,14 +778,50 @@ async def tick(ctx: Context):
             del watches[ref]
             save()
         return
+    if now() < unstamp(watch["real"]) - WATCH_CLOSE and now().minute % WATCH_EVERY:
+        return
 
     train, following = await find_train(ref)
     state = status(train, unstamp(ref[:10]))
-    if state == watch["status"]:
+    running = train and not train["cancelled"]
+    track, shown = "", None
+    if running and now() >= train["real"] - WATCH_CLOSE:
+        track, shown = await panel_entry(ref)
+    if watches.get(ref) is not watch:           # suivi arrêté pendant les appels
         return
-    text, keyboard = train_view(uid, ref, train, following)
-    await ctx.bot.send_message(watch["chat_id"], text, reply_markup=keyboard)
-    watch["status"] = state
+
+    # Le panneau connaît parfois un retard de dernière minute avant l'API.
+    if running and now() >= max(train["real"], shown or train["real"]):
+        platform = track or watch.get("platform")
+        await ctx.bot.send_message(watch["chat_id"], (
+            f"🚄 <b>{escape(train['label'])} · parti</b>\n"
+            f"{escape(train['station'])} → <b>{escape(train['dir'])}</b>\n"
+            f"Départ à <b>{max(train['real'], shown or train['real']):%H:%M}</b>"
+            + (f" · voie {escape(platform)}" if platform else "")
+            + "\n\n<i>Suivi terminé. Bon voyage !</i>"), reply_markup=InlineKeyboardMarkup([HOME]))
+        if watches.get(ref) is watch:
+            del watches[ref]
+        save()
+        ctx.job.schedule_removal()
+        return
+
+    before = watch.get("platform", "")
+    moved = bool(track) and track != before
+    if state != watch["status"] or moved:
+        if moved:
+            watch["platform"] = track           # lu par train_view
+        text, keyboard = train_view(uid, ref, train, following)
+        if moved:
+            text = (f"🛤️ <b>Changement de voie : {escape(before)} → {escape(track)}</b>\n\n" if before
+                    else f"🛤️ <b>Voie {escape(track)} annoncée</b>\n\n") + text
+        try:
+            await ctx.bot.send_message(watch["chat_id"], text, reply_markup=keyboard)
+        except TelegramError:
+            watch["platform"] = before
+            raise
+        watch["status"] = state
+    elif not train or stamp(train["real"]) == watch["real"]:
+        return
     if train:
         watch["real"] = stamp(train["real"])
     save()

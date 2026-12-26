@@ -9,6 +9,7 @@ Ce bot Telegram open source permet de consulter facilement les horaires des trai
 * **Trajet direct** entre deux gares, avec heure d'arrivée et durée (sans correspondance).
 * **Suivi d'un train** : jusqu'à 5 trains simultanément par utilisateur.
 * **Alertes automatiques** dès 3 minutes de retard, en cas de suppression ou de retour à l'heure, avec le train suivant dans la même direction.
+* **Voie et départ** : un message dès que la voie est affichée en gare (ou si elle change), puis un autre à l'heure de départ réelle, qui termine le suivi. La voie vient du panneau public de Gares & Connexions, non documenté : elle peut manquer pour certaines gares.
 
 ## 🚀 Déploiement
 
