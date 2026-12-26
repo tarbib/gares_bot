@@ -325,19 +325,24 @@ async def find_train(ref: str) -> tuple[dict | None, dict | None]:
             # Le même numéro repasse le lendemain.
             if t["num"] == num and t["sched"] < planned + timedelta(hours=12):
                 if t["uic"] and not t["cancelled"] and now() > t["real"] - WATCH_CLOSE:
-                    await read_panel(t, is_arrival(code))
+                    await read_panel(ref, t)
                 return t, next((n for n in trains if n["dir"] == t["dir"]
                                 and n["real"] > t["real"] and not n["cancelled"]), None)
     return None, None
 
 
-async def read_panel(train: dict, arrival: bool):
+LINES: dict[str, tuple] = {}        # dernière ligne lue au panneau pour chaque train
+
+
+async def read_panel(ref: str, train: dict):
     """Ajoute à un train ce qu'affiche sa gare : la voie, parfois un retard que l'API ignore encore.
 
+    Le panneau efface un train juste avant son passage : sa dernière ligne reste valable.
     La voie est un plus : une panne ici ne doit pas bloquer les autres alertes.
     """
     try:
-        r = await panel.get(f"/schedule-table/{'Arrivals' if arrival else 'Departures'}/00{train['uic']}")
+        side = "Arrivals" if is_arrival(ref) else "Departures"
+        r = await panel.get(f"/schedule-table/{side}/00{train['uic']}")
         r.raise_for_status()
         for line in r.json():
             sched, real = (datetime.fromisoformat(line[key]).astimezone(TZ).replace(tzinfo=None)
@@ -345,11 +350,14 @@ async def read_panel(train: dict, arrival: bool):
             # Une ligne réunit parfois deux rames (« 155926-155927 ») ; le même numéro repasse le lendemain.
             if (line["trainMode"] == "TRAIN" and {*train["num"].split("-")} & {*line["trainNumber"].split("-")}
                     and abs(sched - train["sched"]) < timedelta(hours=12)):
-                train.update(track=line["platform"]["track"] or "", real=max(real, train["real"]),
-                             cancelled=line["informationStatus"]["trainStatus"] == "SUPPRESSION_TOTALE")
-                return
+                LINES[ref] = (line["platform"]["track"] or "", real,
+                              line["informationStatus"]["trainStatus"] == "SUPPRESSION_TOTALE")
+                break
     except Exception as e:                      # source non documentée : elle peut changer sans prévenir
         logger.warning("Panneau de gare illisible : %s", type(e).__name__)
+    if ref in LINES:
+        track, real, cancelled = LINES[ref]
+        train.update(track=track, real=max(real, train["real"]), cancelled=cancelled)
 
 
 def status(train: dict | None, planned: datetime) -> str:
@@ -807,7 +815,7 @@ async def tick(ctx: Context):
     state = status(train, unstamp(ref[:10]))
     before = track = watch.get("track", "")
     if train:
-        # Le panneau efface le train, donc sa voie, dès qu'il est passé.
+        # Après un redémarrage, le panneau a pu effacer le train : sa voie reste celle annoncée.
         track = train["track"] = train["track"] or before
 
     if train and not train["cancelled"] and now() >= train["real"]:
